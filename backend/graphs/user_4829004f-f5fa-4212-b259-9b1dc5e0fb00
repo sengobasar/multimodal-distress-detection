@@ -1,0 +1,15 @@
+// Therapeutic Roadmap
+digraph {
+	rankdir=TB size="8,5"
+	node [color=lightblue fontname=Arial shape=box style="rounded,filled"]
+	P [label="PROBLEM
+Analysis incomplete" color=salmon]
+	O [label="EXPECTED OUTCOME
+Restored system functionality" color=lightgreen]
+	I0 [label="Retry session upload"]
+	P -> I0
+	I0 -> O
+	I1 [label="Check AI model connectivity"]
+	P -> I1
+	I1 -> O
+}

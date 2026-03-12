@@ -111,12 +111,20 @@ app = FastAPI(title="Multimodal Mental Health API")
 rag_service = RagService()
 therapy_graph = TherapyGraph()
 
+from fastapi.staticfiles import StaticFiles
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Serve static files (graphs and uploads)
+GRAPHS_DIR = BASE_DIR / "graphs"
+GRAPHS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/graphs", StaticFiles(directory=str(GRAPHS_DIR)), name="graphs")
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 
 from fastapi.responses import JSONResponse
 import traceback

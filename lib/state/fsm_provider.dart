@@ -9,6 +9,7 @@ import '../services/session_service.dart';
 class FsmState {
   final String? currentQuestionId;
   final Map<String, int> answers;
+  final Map<String, dynamic> moduleScores;
   final bool isComplete;
   final bool isSubmitting;
   final bool isHighRisk;
@@ -34,6 +35,7 @@ class FsmState {
   const FsmState({
     this.currentQuestionId,
     this.answers = const {},
+    this.moduleScores = const {},
     this.isComplete = false,
     this.isSubmitting = false,
     this.isHighRisk = false,
@@ -54,6 +56,7 @@ class FsmState {
   FsmState copyWith({
     String? currentQuestionId,
     Map<String, int>? answers,
+    Map<String, dynamic>? moduleScores,
     bool? isComplete,
     bool? isSubmitting,
     bool? isHighRisk,
@@ -74,6 +77,7 @@ class FsmState {
     return FsmState(
       currentQuestionId: currentQuestionId ?? this.currentQuestionId,
       answers: answers ?? this.answers,
+      moduleScores: moduleScores ?? this.moduleScores,
       isComplete: isComplete ?? this.isComplete,
       isSubmitting: isSubmitting ?? this.isSubmitting,
       isHighRisk: isHighRisk ?? this.isHighRisk,
@@ -240,6 +244,8 @@ class FsmNotifier extends StateNotifier<FsmState> {
   // ─────────────────────────────────────────────
 
   void finish() {
+    final scores = _engine.computeModuleScores();
+    final scoresJson = scores.map((key, value) => MapEntry(key, value.toJson()));
 
     state = state.copyWith(
       isComplete: true,
@@ -247,8 +253,8 @@ class FsmNotifier extends StateNotifier<FsmState> {
       isElicitationStage: false,
       isVoiceStage: false,
       currentProbeId: null,
+      moduleScores: scoresJson,
     );
-
   }
 
   // ─────────────────────────────────────────────

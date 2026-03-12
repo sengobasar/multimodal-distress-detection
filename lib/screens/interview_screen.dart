@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:fl_chart/fl_chart.dart';
 
 import '../state/fsm_provider.dart';
 import '../data/question_bank.dart';
@@ -123,6 +124,16 @@ class InterviewScreen extends ConsumerWidget {
             ),
 
             // ══════════════════════════════════════
+            // 📊 RADAR DISTRESS CHART
+            // ══════════════════════════════════════
+            if (state.moduleScores.isNotEmpty) ...[
+              _SectionHeader(title: "Distress Profile", emoji: "📊"),
+              const SizedBox(height: 12),
+              _RadarDistressChart(moduleScores: state.moduleScores),
+              const SizedBox(height: 24),
+            ],
+
+            // ══════════════════════════════════════
             // 💡 DYNAMIC CBT INTERVENTIONS (from RAG)
             // ══════════════════════════════════════
             if (state.therapyPlan != null) ...[
@@ -130,6 +141,21 @@ class InterviewScreen extends ConsumerWidget {
               _SectionHeader(title: "RAG-Powered CBT Plan", emoji: "🧠"),
               const SizedBox(height: 12),
               _TherapyPlanCard(plan: state.therapyPlan!),
+              
+              if (state.graphPath != null) ...[
+                const SizedBox(height: 16),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: Image.network(
+                    "http://127.0.0.1:8080/${state.graphPath}",
+                    loadingBuilder: (context, child, loadingProgress) {
+                      if (loadingProgress == null) return child;
+                      return const Center(child: CircularProgressIndicator());
+                    },
+                    errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
+                  ),
+                ),
+              ],
             ] else if (suggestions.isNotEmpty) ...[
               const SizedBox(height: 28),
               _SectionHeader(title: "Personalized Coping Exercises", emoji: "💡"),
@@ -701,6 +727,65 @@ class _CopingCard extends StatelessWidget {
             );
           }),
         ],
+      ),
+    );
+  }
+}
+
+// ══════════════════════════════════════════════════════════
+// Radar Distress Chart
+// ══════════════════════════════════════════════════════════
+
+class _RadarDistressChart extends StatelessWidget {
+  final Map<String, dynamic> moduleScores;
+
+  const _RadarDistressChart({required this.moduleScores});
+
+  @override
+  Widget build(BuildContext context) {
+    // Expected modules for the chart
+    const modules = ["mood", "anxiety", "social", "sleep", "energy", "cognitive"];
+    
+    final dataSets = [
+      RadarDataSet(
+        fillColor: const Color(0xFF1A73E8).withOpacity(0.2),
+        borderColor: const Color(0xFF1A73E8),
+        entryRadius: 3,
+        dataEntries: modules.map((m) {
+          final score = moduleScores[m]?['average_score'] ?? 1.0;
+          // Map 1.0-5.0 to 0.0-1.0 for the chart
+          return RadarEntry(value: (score - 1.0) / 4.0);
+        }).toList(),
+      ),
+    ];
+
+    return Container(
+      height: 240,
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.grey.shade100),
+      ),
+      child: RadarChart(
+        RadarChartData(
+          dataSets: dataSets,
+          radarBackgroundColor: Colors.transparent,
+          borderData: FlBorderData(show: false),
+          radarBorderData: const BorderSide(color: Colors.transparent),
+          titlePositionPercentageOffset: 0.15,
+          titleTextStyle: const TextStyle(color: Color(0xFF7A839A), fontSize: 10, fontWeight: FontWeight.w500),
+          getTitle: (index, angle) {
+            final label = modules[index];
+            return RadarChartTitle(
+              text: label[0].toUpperCase() + label.substring(1),
+              angle: angle,
+            );
+          },
+          tickCount: 4,
+          ticksTextStyle: const TextStyle(color: Colors.transparent),
+          gridBorderData: BorderSide(color: Colors.grey.shade100, width: 1),
+        ),
       ),
     );
   }
