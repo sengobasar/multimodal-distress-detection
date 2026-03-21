@@ -1,0 +1,15 @@
+// Therapeutic Roadmap
+digraph {
+	rankdir=TB size="8,5"
+	node [color=lightblue fontname=Arial shape=box style="rounded,filled"]
+	P [label="PROBLEM
+The user is experiencing [specific clinical summary] with a risk score of 0.26." color=salmon]
+	O [label="EXPECTED OUTCOME
+The user's depressive symptoms should decrease, they will experience more positive emotions, and they can develop healthy behaviors that promote long-term mental health." color=lightgreen]
+	I0 [label="Start by helping the user identify their ruminative thoughts and challenge them using cognitive restructuring."]
+	P -> I0
+	I0 -> O
+	I1 [label="Encourage the user to engage in physical exercise or other pleasurable activities to boost mood and improve wellbeing."]
+	P -> I1
+	I1 -> O
+}
