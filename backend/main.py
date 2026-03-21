@@ -168,58 +168,6 @@ def _append_json(data: dict):
     with open(SESSIONS_JSON, "a", encoding="utf-8") as f:
         f.write(json.dumps(data) + "\n")
 
-def _update_session_rag(session_id: str, therapy_plan: dict, graph_path: str):
-    """
-    Updates the session record in the JSON file with the RAG results.
-    """
-    if not SESSIONS_JSON.exists():
-        return
-    
-    updated_lines = []
-    with open(SESSIONS_JSON, "r", encoding="utf-8") as f:
-        for line in f:
-            if not line.strip(): continue
-            data = json.loads(line)
-            if data.get("session_id") == session_id:
-                data["therapy_plan"] = therapy_plan
-                data["graph_path"] = graph_path
-            updated_lines.append(json.dumps(data))
-            
-    with open(SESSIONS_JSON, "w", encoding="utf-8") as f:
-        for line in updated_lines:
-            f.write(line + "\n")
-
-
-async def run_rag_background(session_id: str, risk: float, risk_level: str, quality_flags: List[str], session_logger: SessionLogger):
-    """
-    Intensive clinical analysis run in background.
-    """
-    rag_stage_start = time.time()
-    try:
-        session_logger.info("RAG", "START", f"Starting RAG analysis with risk_level={risk_level}, risk_score={risk:.4f}, flags={quality_flags}")
-        
-        rag_state = {
-            "emotion": risk_level.lower(),
-            "risk_score": risk,
-            "signals": quality_flags
-        }
-        session_logger.info("RAG", "INFO", f"Input to LLM: {rag_state}")
-        
-        therapy_plan = await run_in_threadpool(rag_service.generate_therapy_plan, rag_state)
-        session_logger.info("RAG", "INFO", f"Generated therapy plan (summary): {therapy_plan.get('summary', 'N/A')}")
-        
-        graph_path = await run_in_threadpool(therapy_graph.generate_roadmap, session_id, therapy_plan)
-        session_logger.info("RAG", "INFO", f"Generated therapy roadmap graph: {graph_path}")
-        
-        # Update JSON record
-        _update_session_rag(session_id, therapy_plan, graph_path)
-        session_logger.info("RAG", "INFO", "Session record updated with RAG results.")
-
-        session_logger.info("RAG", "END", f"RAG analysis completed. Duration: {time.time() - rag_stage_start:.2f}s")
-    except Exception as e:
-        session_logger.error("RAG", "ERROR", "RAG analysis failed.", exc=e)
-
-
 def _append_csv(session: SessionIn, risk_score: float, risk_level: str):
 
     # Calculate total questions from modules if total_questions_answered is 0
@@ -473,7 +421,50 @@ async def create_session(
     session_logger.info("RISK_FLAG", "INFO", f"Session identified as high risk: {is_high}")
 
     # --------------------------------------------
-    # Store results (Basic) (STORAGE Stage)
+    # RAG Analysis & Graph Generation (RAG_GRAPH_GENERATION Stage)
+    # --------------------------------------------
+    rag_graph_start = time.time()
+    final_therapy_plan = None
+    final_graph_path = None
+    try:
+        session_logger.info("RAG_GRAPH_GENERATION", "START", "Starting synchronous RAG analysis and therapy graph generation.")
+        
+        rag_state = {
+            "emotion": risk_level.lower(),
+            "risk_score": risk,
+            "signals": quality_flags
+        }
+        session_logger.info("RAG_GRAPH_GENERATION", "INFO", f"Input to LLM for therapy plan: {rag_state}")
+        
+        # Synchronously generate therapy plan
+        final_therapy_plan = await run_in_threadpool(rag_service.generate_therapy_plan, rag_state)
+        session_logger.info("RAG_GRAPH_GENERATION", "INFO", f"Generated therapy plan (summary): {final_therapy_plan.get('summary', 'N/A')}")
+        
+        # Synchronously generate graph
+        # therapy_graph.generate_roadmap should return a relative path like "/graphs/session_ID.png"
+        graph_relative_url = await run_in_threadpool(therapy_graph.generate_roadmap, session_obj.session_id, final_therapy_plan)
+        
+        # Construct absolute path for verification
+        graph_filename = Path(graph_relative_url).name # e.g., session_ID.png
+        graph_abs_path = GRAPHS_DIR / graph_filename
+
+        # Verify file exists
+        if graph_abs_path.exists():
+            final_graph_path = graph_relative_url # Store the URL for the frontend
+            session_logger.info("RAG_GRAPH_GENERATION", "INFO", f"Graph generated successfully. Local path: {graph_abs_path}")
+            session_logger.debug("RAG_GRAPH_GENERATION", "DEBUG", f"[GRAPH] Generated at: {final_graph_path}")
+        else:
+            session_logger.error("RAG_GRAPH_GENERATION", "ERROR", f"Generated graph file not found on disk at {graph_abs_path}. Returned URL: {graph_relative_url}")
+            session_errors.append({"stage": "RAG_GRAPH_GENERATION", "type": "FileNotFound", "message": f"Graph file not created at {graph_abs_path}"})
+            final_graph_path = None # Ensure it's explicitly None if not found
+
+        session_logger.info("RAG_GRAPH_GENERATION", "END", f"RAG analysis and graph generation completed. Duration: {time.time() - rag_graph_start:.2f}s")
+    except Exception as e:
+        session_logger.error("RAG_GRAPH_GENERATION", "ERROR", "RAG analysis or therapy graph generation failed.", exc=e)
+        session_errors.append({"stage": "RAG_GRAPH_GENERATION", "type": type(e).__name__, "message": str(e)})
+
+    # --------------------------------------------
+    # Store results (STORAGE Stage)
     # --------------------------------------------
     storage_start = time.time()
     try:
@@ -485,8 +476,8 @@ async def create_session(
         session_record["risk_z_score"] = risk_z
         session_record["latency_z_score"] = latency_z
         session_record["quality_flags"] = quality_flags
-        session_record["therapy_plan"] = None # Will be updated by background task
-        session_record["graph_path"] = None
+        session_record["therapy_plan"] = final_therapy_plan
+        session_record["graph_path"] = final_graph_path
 
         _append_json(session_record)
         session_logger.info("STORAGE", "INFO", "Appended session data to JSON log.")
@@ -496,22 +487,6 @@ async def create_session(
     except Exception as e:
         session_logger.error("STORAGE", "ERROR", "Failed to store session results.", exc=e)
         session_errors.append({"stage": "STORAGE", "type": type(e).__name__, "message": str(e)})
-
-    # --------------------------------------------
-    # Queue RAG-CBT (Background) (RAG Stage)
-    # --------------------------------------------
-    if background_tasks:
-        session_logger.info("RAG", "QUEUE", "Queuing RAG-CBT analysis in background.")
-        background_tasks.add_task(
-            run_rag_background, 
-            session_obj.session_id, 
-            risk, 
-            risk_level, 
-            quality_flags,
-            session_logger # Pass the logger instance
-        )
-    else:
-        session_logger.info("RAG", "SKIP", "Background tasks not available, RAG-CBT skipped.")
 
     # --------------------------------------------
     # API response (Instant) (RESPONSE Stage)
@@ -525,7 +500,8 @@ async def create_session(
         "consistency": consistency,
         "risk_z_score": risk_z,
         "latency_z_score": latency_z,
-        "quality_flags": quality_flags
+        "quality_flags": quality_flags,
+        "graph_path": final_graph_path
     }
     session_logger.info("RESPONSE", "START", "Preparing API response.")
     session_logger.info("RESPONSE", "END", f"API response prepared. Duration: {time.time() - response_start:.2f}s")
