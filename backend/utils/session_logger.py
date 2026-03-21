@@ -27,6 +27,9 @@ class SessionLogger:
     def _log(self, level, stage, status, message):
         self.logger.log(level, message, extra={'stage': stage, 'status': status})
 
+    def debug(self, stage: str, status: str, detail: str):
+        self._log(logging.DEBUG, stage, status, detail)
+
     def info(self, stage: str, status: str, detail: str):
         self._log(logging.INFO, stage, status, detail)
 
