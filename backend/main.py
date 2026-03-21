@@ -3,6 +3,8 @@ from __future__ import annotations
 import sys
 import csv
 import json
+import logging
+import time
 from pathlib import Path
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -10,6 +12,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, status, UploadFile, File, Form, Depends, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
+
+# Configure general logging for application startup/errors not tied to a session
+logging.basicConfig(level=logging.INFO, format='[%(asctime)s] [%(levelname)s] %(message)s')
+logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------
 # Path setup
@@ -20,15 +26,17 @@ sys.path.append(str(BASE_DIR))
 
 DATA_DIR = BASE_DIR / "data"
 UPLOAD_DIR = BASE_DIR / "uploads"
+LOGS_DIR = BASE_DIR / "logs"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 SESSIONS_JSON = DATA_DIR / "sessions.json"
 SESSIONS_CSV = DATA_DIR / "sessions.csv"
 
-print("Backend starting...")
-print("Backend path:", BASE_DIR)
+logger.info("Backend starting...")
+logger.info(f"Backend path: {BASE_DIR}")
 
 # ------------------------------------------------------------
 # ML Engine
@@ -36,6 +44,7 @@ print("Backend path:", BASE_DIR)
 
 from mental_state_engine.src.main import run_pipeline
 from face_affect_pipeline.affect_runner import run_affect_pipeline
+from utils.session_logger import SessionLogger
 
 from baseline_model import (
     update_baseline,
@@ -132,7 +141,7 @@ from fastapi.exceptions import RequestValidationError
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request, exc):
-    print("VALIDATION ERROR:", exc.errors())
+    logger.error(f"VALIDATION ERROR: {exc.errors()}", exc_info=True)
     return JSONResponse(
         status_code=422,
         content={"status": "error", "message": "Validation Error", "details": exc.errors()}
@@ -141,7 +150,7 @@ async def validation_exception_handler(request, exc):
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
     trace = traceback.format_exc()
-    print("GLOBAL ERROR:", trace)
+    logger.error(f"GLOBAL ERROR: {str(exc)}", exc_info=True)
     return JSONResponse(
         status_code=500,
         content={"status": "error", "message": str(exc), "trace": trace}
@@ -181,25 +190,34 @@ def _update_session_rag(session_id: str, therapy_plan: dict, graph_path: str):
             f.write(line + "\n")
 
 
-async def run_rag_background(session_id: str, risk: float, risk_level: str, quality_flags: List[str]):
+async def run_rag_background(session_id: str, risk: float, risk_level: str, quality_flags: List[str], session_logger: SessionLogger):
     """
     Intensive clinical analysis run in background.
     """
+    rag_stage_start = time.time()
     try:
+        session_logger.info("RAG", "START", f"Starting RAG analysis with risk_level={risk_level}, risk_score={risk:.4f}, flags={quality_flags}")
+        
         rag_state = {
             "emotion": risk_level.lower(),
             "risk_score": risk,
             "signals": quality_flags
         }
-        print(f"BKG RAG: Starting analysis for {session_id}")
+        session_logger.info("RAG", "INFO", f"Input to LLM: {rag_state}")
+        
         therapy_plan = await run_in_threadpool(rag_service.generate_therapy_plan, rag_state)
+        session_logger.info("RAG", "INFO", f"Generated therapy plan (summary): {therapy_plan.get('summary', 'N/A')}")
+        
         graph_path = await run_in_threadpool(therapy_graph.generate_roadmap, session_id, therapy_plan)
+        session_logger.info("RAG", "INFO", f"Generated therapy roadmap graph: {graph_path}")
         
         # Update JSON record
         _update_session_rag(session_id, therapy_plan, graph_path)
-        print(f"BKG RAG: Completed analysis for {session_id}")
+        session_logger.info("RAG", "INFO", "Session record updated with RAG results.")
+
+        session_logger.info("RAG", "END", f"RAG analysis completed. Duration: {time.time() - rag_stage_start:.2f}s")
     except Exception as e:
-        print(f"BKG RAG ERROR: {e}")
+        session_logger.error("RAG", "ERROR", "RAG analysis failed.", exc=e)
 
 
 def _append_csv(session: SessionIn, risk_score: float, risk_level: str):
@@ -244,202 +262,290 @@ async def create_session(
     face_image: UploadFile = File(...),
     voice_audio: UploadFile = File(...)
 ) -> Dict[str, Any]:
+    session_start_time = time.time()
+    session_errors = []
+    session_logger = None # Will be initialized once session_id is known
+
+    # Log initial request reception
+    logger.info(f"REQUEST_RECEIVED - START: New session request received.")
 
     # ------------------------------------------------------------
-    # Parse JSON session
+    # Parse JSON session (DATA_VALIDATION Stage)
     # ------------------------------------------------------------
+    data_validation_start = time.time()
+    session_data = {}
+    session_obj: Optional[SessionIn] = None
+    session_id: str = "UNKNOWN_SESSION" # Default for early errors
 
     try:
         session_data = json.loads(session)
         # Handle case where flutter multipart request double-escapes the JSON string
         if isinstance(session_data, str):
             session_data = json.loads(session_data)
+        
+        session_obj = SessionIn(**session_data)
+        session_id = session_obj.session_id # Session ID is now known
+
+        session_logger = SessionLogger(session_id, LOGS_DIR)
+        session_logger.info("DATA_VALIDATION", "START", "Parsing session JSON and validating data.")
+        session_logger.info("DATA_VALIDATION", "INFO", f"Session ID: {session_id}, App Version: {session_obj.app_version}")
+        session_logger.debug("DATA_VALIDATION", "DEBUG", f"Raw Session Data: {json.dumps(session_data, indent=2)}")
+        session_logger.info("DATA_VALIDATION", "END", f"Validation completed. Duration: {time.time() - data_validation_start:.2f}s")
+
     except json.JSONDecodeError as e:
-        print("JSON Decode Error string:", repr(session))
+        logger.error(f"DATA_VALIDATION - ERROR: Invalid JSON payload: {str(e)}", exc_info=True)
+        session_errors.append({"stage": "DATA_VALIDATION", "type": "JSONDecodeError", "message": str(e)})
         return {
             "status": "error",
             "message": f"Invalid JSON payload: {str(e)}"
         }
+    except Exception as e:
+        # Catch pydantic validation errors or other general parsing issues
+        logger.error(f"DATA_VALIDATION - ERROR: Session data validation failed: {str(e)}", exc_info=True)
+        session_errors.append({"stage": "DATA_VALIDATION", "type": type(e).__name__, "message": str(e)})
+        return {
+            "status": "error",
+            "message": f"Session data validation failed: {str(e)}"
+        }
+    finally:
+        if not session_logger: # If session_id was never successfully extracted
+            session_logger = SessionLogger(session_id, LOGS_DIR) # Fallback logger
 
-    print("DEBUG: Raw Session Data:", json.dumps(session_data, indent=2))
-    session_obj = SessionIn(**session_data)
-
-    print("Session received:", session_obj.session_id)
 
     # --------------------------------------------
-    # Save uploaded media
+    # Save uploaded media (FILE_SAVE Stage)
     # --------------------------------------------
-
-    # Use extensions from uploaded files
-    face_ext = face_image.filename.split('.')[-1] if face_image.filename and '.' in face_image.filename else "jpg"
-    voice_ext = voice_audio.filename.split('.')[-1] if voice_audio.filename and '.' in voice_audio.filename else "wav"
-
-    face_path = UPLOAD_DIR / f"{session_obj.session_id}_face.{face_ext}"
-    voice_path = UPLOAD_DIR / f"{session_obj.session_id}_voice.{voice_ext}"
-
+    file_save_start = time.time()
+    face_path = Path()
+    voice_path = Path()
     try:
+        session_logger.info("FILE_SAVE", "START", "Saving uploaded media files.")
+        
+        # Use extensions from uploaded files
+        face_ext = face_image.filename.split('.')[-1] if face_image.filename and '.' in face_image.filename else "jpg"
+        voice_ext = voice_audio.filename.split('.')[-1] if voice_audio.filename and '.' in voice_audio.filename else "wav"
+
+        face_path = UPLOAD_DIR / f"{session_obj.session_id}_face.{face_ext}"
+        voice_path = UPLOAD_DIR / f"{session_obj.session_id}_voice.{voice_ext}"
 
         with open(face_path, "wb") as f:
             f.write(await face_image.read())
+        session_logger.info("FILE_SAVE", "INFO", f"Saved face image: {face_path}")
 
         with open(voice_path, "wb") as f:
             f.write(await voice_audio.read())
-
-        print("Saved face:", face_path)
-        print("Saved voice:", voice_path)
+        session_logger.info("FILE_SAVE", "INFO", f"Saved voice audio: {voice_path}")
+        
+        session_logger.info("FILE_SAVE", "END", f"File saving completed. Duration: {time.time() - file_save_start:.2f}s")
 
     except Exception as e:
-
-        print("File saving error:", e)
-
+        session_logger.error("FILE_SAVE", "ERROR", "Failed to save uploaded files.", exc=e)
+        session_errors.append({"stage": "FILE_SAVE", "type": type(e).__name__, "message": str(e)})
         return {
             "status": "error",
             "message": "Failed to save uploaded files"
         }
 
     # --------------------------------------------
-    # Explicit questionnaire features (All 6 modules)
+    # Explicit questionnaire features (Implicit stage, part of MENTAL_ENGINE preparation)
     # --------------------------------------------
-
     module_averages = {}
     for mod in ["mood", "anxiety", "social", "sleep", "energy", "cognitive"]:
         score_obj = session_obj.module_scores.get(mod)
         module_averages[mod] = score_obj.average_score if score_obj else 0.0
+    session_logger.info("MENTAL_ENGINE_PREP", "INFO", f"Extracted module averages: {module_averages}")
 
     # --------------------------------------------
-    # Latency features
+    # Extract latency features (Implicit stage, part of MENTAL_ENGINE preparation)
     # --------------------------------------------
-
     latencies = []
-    avg_latency = 0
+    avg_latency = 0.0
 
     if session_obj.responses:
+        try:
+            times = [datetime.fromisoformat(r.answered_at) for r in session_obj.responses]
+            for i in range(1, len(times)):
+                delta = (times[i] - times[i - 1]).total_seconds()
+                latencies.append(delta)
 
-        times = [datetime.fromisoformat(r.answered_at) for r in session_obj.responses]
-
-        for i in range(1, len(times)):
-
-            delta = (times[i] - times[i - 1]).total_seconds()
-            latencies.append(delta)
-
-        if latencies:
-            avg_latency = sum(latencies) / len(latencies)
+            if latencies:
+                avg_latency = sum(latencies) / len(latencies)
+            session_logger.info("MENTAL_ENGINE_PREP", "INFO", f"Calculated average latency: {avg_latency:.2f}s across {len(latencies)} intervals.")
+        except Exception as e:
+            session_logger.error("MENTAL_ENGINE_PREP", "ERROR", "Failed to calculate response latencies.", exc=e)
+            session_errors.append({"stage": "MENTAL_ENGINE_PREP", "type": type(e).__name__, "message": str(e)})
+    else:
+        session_logger.info("MENTAL_ENGINE_PREP", "INFO", "No responses provided, latency calculation skipped.")
 
     # --------------------------------------------
-    # Text input
+    # Text input (Implicit stage, part of MENTAL_ENGINE preparation)
     # --------------------------------------------
-
     free_text = (session_obj.user_text or "").strip()
+    session_logger.info("MENTAL_ENGINE_PREP", "INFO", f"User text length: {len(free_text)} characters.")
 
     # --------------------------------------------
-    # Affect pipeline (Face + Voice)
+    # Affect pipeline (Face + Voice) (AFFECT_PIPELINE Stage)
     # --------------------------------------------
-
+    affect_pipeline_start = time.time()
+    affect_features = []
     try:
-        print(f"PIPELINE: Starting Affect for {session_obj.session_id}...")
+        session_logger.info("AFFECT_PIPELINE", "START", "Starting multimodal affect pipeline (Face + Voice).")
         affect_features = run_affect_pipeline(
             str(face_path),
-            str(voice_path)
+            str(voice_path),
+            session_logger # Pass the logger instance
         )
-        print(f"PIPELINE: Affect completed for {session_obj.session_id}")
-
-        if affect_features is None:
+        if affect_features is None: # ensure it's always a list even if affect_runner returns None
             affect_features = []
-
-        print("Affect features:", affect_features)
-
+        session_logger.info("AFFECT_PIPELINE", "INFO", f"Affect features (first 5 elements): {affect_features[:5]}...")
+        session_logger.info("AFFECT_PIPELINE", "END", f"Affect pipeline completed. Duration: {time.time() - affect_pipeline_start:.2f}s")
     except Exception as e:
-        print(f"PIPELINE: Affect error: {e}")
-        affect_features = []
+        session_logger.error("AFFECT_PIPELINE", "ERROR", "Multimodal affect pipeline failed.", exc=e)
+        session_errors.append({"stage": "AFFECT_PIPELINE", "type": type(e).__name__, "message": str(e)})
+        affect_features = [] # Fallback to empty list
 
     # --------------------------------------------
-    # Calculate Results
+    # Calculate Results (MENTAL_ENGINE Stage)
     # --------------------------------------------
+    mental_engine_start = time.time()
+    engine_output = {}
+    risk = 0.0
+    risk_level = "UNKNOWN"
+    consistency = 0.0
 
     try:
-        print(f"PIPELINE: Starting Mental State Engine for {session_obj.session_id}...")
+        session_logger.info("MENTAL_ENGINE", "START", "Starting Mental State Engine.")
+        session_logger.info("MENTAL_ENGINE", "INFO", f"Input to engine - Modules: {len(module_averages)} | Text present: {len(free_text)>0} | Latencies: {len(latencies)} | Affect features: {len(affect_features)}")
+        
         engine_output = run_pipeline(
             module_averages,
             free_text,
             latencies,
             affect_features
         )
-        print(f"PIPELINE: Mental State Engine completed for {session_obj.session_id}")
+        risk = engine_output.get("risk_score", 0.0)
+        risk_level = engine_output.get("risk_level", "UNKNOWN")
+        consistency = engine_output.get("consistency", 0.0)
+
+        session_logger.info("MENTAL_ENGINE", "INFO", f"Engine output - Risk Score: {risk:.4f}, Risk Level: {risk_level}, Consistency: {consistency:.2f}")
+        session_logger.debug("MENTAL_ENGINE", "DEBUG", f"Full Engine Output: {engine_output}")
+        session_logger.info("MENTAL_ENGINE", "END", f"Mental State Engine completed. Duration: {time.time() - mental_engine_start:.2f}s")
     except Exception as e:
-        print(f"PIPELINE: Mental State Engine error: {e}")
-        return {"status": "error", "message": f"Mental State Engine failed: {str(e)}"}
-
-    print("Engine Output:", engine_output)
-
-    risk = engine_output["risk_score"]
-    risk_level = engine_output["risk_level"]
+        session_logger.error("MENTAL_ENGINE", "ERROR", "Mental State Engine failed.", exc=e)
+        session_errors.append({"stage": "MENTAL_ENGINE", "type": type(e).__name__, "message": str(e)})
+        return {"status": "error", "message": f"Mental State Engine failed: {str(e)}"} # Critical failure, cannot proceed
 
     # --------------------------------------------
-    # Statistical baseline normalization
+    # Statistical baseline normalization (BASELINE Stage)
     # --------------------------------------------
-
-    baseline_data = load_baseline()
-
-    risk_z = compute_z_score(risk, baseline_data["risk_scores"])
-    latency_z = compute_z_score(avg_latency, baseline_data["latencies"])
-
+    baseline_start = time.time()
+    risk_z = 0.0
+    latency_z = 0.0
     quality_flags = []
+    try:
+        session_logger.info("BASELINE", "START", "Performing statistical baseline normalization.")
+        baseline_data = load_baseline()
+        session_logger.info("BASELINE", "INFO", f"Loaded baseline with {len(baseline_data.get('risk_scores', []))} risk scores and {len(baseline_data.get('latencies', []))} latencies.")
 
-    if abs(risk_z) > 2:
-        quality_flags.append("risk_outlier")
+        risk_z = compute_z_score(risk, baseline_data.get("risk_scores", []))
+        latency_z = compute_z_score(avg_latency, baseline_data.get("latencies", []))
+        session_logger.info("BASELINE", "INFO", f"Risk Z-Score: {risk_z:.2f}, Latency Z-Score: {latency_z:.2f}")
 
-    if abs(latency_z) > 2:
-        quality_flags.append("latency_outlier")
+        if abs(risk_z) > 2:
+            quality_flags.append("risk_outlier")
+            session_logger.warning("BASELINE", "WARNING", f"Risk score {risk:.4f} is an outlier (Z={risk_z:.2f}).")
 
-    update_baseline(risk, avg_latency)
+        if abs(latency_z) > 2:
+            quality_flags.append("latency_outlier")
+            session_logger.warning("BASELINE", "WARNING", f"Average latency {avg_latency:.2f}s is an outlier (Z={latency_z:.2f}).")
+
+        update_baseline(risk, avg_latency)
+        session_logger.info("BASELINE", "INFO", "Baseline updated with current session's risk and latency.")
+        session_logger.info("BASELINE", "END", f"Baseline processing completed. Duration: {time.time() - baseline_start:.2f}s")
+    except Exception as e:
+        session_logger.error("BASELINE", "ERROR", "Baseline processing failed.", exc=e)
+        session_errors.append({"stage": "BASELINE", "type": type(e).__name__, "message": str(e)})
 
     # --------------------------------------------
-    # Sync High Risk Flag
+    # Sync High Risk Flag (Implicit stage)
     # --------------------------------------------
     is_high = (risk_level == "HIGH")
-    # --------------------------------------------
-    # Store results (Basic)
-    # --------------------------------------------
-
-    session_record = session_obj.model_dump()
-    session_record["engine_output"] = engine_output
-    session_record["risk_score"] = risk
-    session_record["risk_level"] = risk_level
-    session_record["risk_z_score"] = risk_z
-    session_record["latency_z_score"] = latency_z
-    session_record["quality_flags"] = quality_flags
-    session_record["therapy_plan"] = None # Will be updated by background task
-    session_record["graph_path"] = None
-
-    _append_json(session_record)
-    _append_csv(session_obj, risk, risk_level)
+    session_logger.info("RISK_FLAG", "INFO", f"Session identified as high risk: {is_high}")
 
     # --------------------------------------------
-    # Queue RAG-CBT (Background)
+    # Store results (Basic) (STORAGE Stage)
+    # --------------------------------------------
+    storage_start = time.time()
+    try:
+        session_logger.info("STORAGE", "START", "Storing session results to JSON and CSV.")
+        session_record = session_obj.model_dump()
+        session_record["engine_output"] = engine_output
+        session_record["risk_score"] = risk
+        session_record["risk_level"] = risk_level
+        session_record["risk_z_score"] = risk_z
+        session_record["latency_z_score"] = latency_z
+        session_record["quality_flags"] = quality_flags
+        session_record["therapy_plan"] = None # Will be updated by background task
+        session_record["graph_path"] = None
+
+        _append_json(session_record)
+        session_logger.info("STORAGE", "INFO", "Appended session data to JSON log.")
+        _append_csv(session_obj, risk, risk_level)
+        session_logger.info("STORAGE", "INFO", "Appended session data to CSV log.")
+        session_logger.info("STORAGE", "END", f"Storage completed. Duration: {time.time() - storage_start:.2f}s")
+    except Exception as e:
+        session_logger.error("STORAGE", "ERROR", "Failed to store session results.", exc=e)
+        session_errors.append({"stage": "STORAGE", "type": type(e).__name__, "message": str(e)})
+
+    # --------------------------------------------
+    # Queue RAG-CBT (Background) (RAG Stage)
     # --------------------------------------------
     if background_tasks:
+        session_logger.info("RAG", "QUEUE", "Queuing RAG-CBT analysis in background.")
         background_tasks.add_task(
             run_rag_background, 
             session_obj.session_id, 
             risk, 
             risk_level, 
-            quality_flags
+            quality_flags,
+            session_logger # Pass the logger instance
         )
+    else:
+        session_logger.info("RAG", "SKIP", "Background tasks not available, RAG-CBT skipped.")
 
     # --------------------------------------------
-    # API response (Instant)
+    # API response (Instant) (RESPONSE Stage)
     # --------------------------------------------
-
-    return {
+    response_start = time.time()
+    response_payload = {
         "status": "ok",
         "session_id": session_obj.session_id,
         "risk_score": risk,
         "risk_level": risk_level,
-        "consistency": engine_output["consistency"],
+        "consistency": consistency,
         "risk_z_score": risk_z,
         "latency_z_score": latency_z,
         "quality_flags": quality_flags
     }
+    session_logger.info("RESPONSE", "START", "Preparing API response.")
+    session_logger.info("RESPONSE", "END", f"API response prepared. Duration: {time.time() - response_start:.2f}s")
+    
+    # --------------------------------------------
+    # Session Summary (SUMMARY Stage)
+    # --------------------------------------------
+    total_session_time = time.time() - session_start_time
+    session_logger.info("SUMMARY", "REPORT", 
+        f"Total Session Time: {total_session_time:.2f}s, "
+        f"Final Risk Score: {risk:.4f}, "
+        f"Risk Level: {risk_level}, "
+        f"Consistency: {consistency:.2f}, "
+        f"Errors: {len(session_errors)}"
+    )
+    for error_detail in session_errors:
+        session_logger.error("SUMMARY", "ERROR_DETAIL", f"Error in stage {error_detail['stage']}: {error_detail['message']}")
+
+    session_logger.close() # Close the session-specific log file handler
+    return response_payload
 
 
 class MentalStateIn(BaseModel):
