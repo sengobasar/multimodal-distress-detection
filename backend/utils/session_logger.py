@@ -24,8 +24,8 @@ class SessionLogger:
             file_handler.setFormatter(formatter)
             self.logger.addHandler(file_handler)
 
-    def _log(self, level, stage, status, message):
-        self.logger.log(level, message, extra={'stage': stage, 'status': status})
+    def _log(self, level, stage, status, message, **kwargs):
+        self.logger.log(level, message, extra={'stage': stage, 'status': status}, **kwargs)
 
     def debug(self, stage: str, status: str, detail: str):
         self._log(logging.DEBUG, stage, status, detail)

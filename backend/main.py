@@ -445,18 +445,22 @@ async def create_session(
         graph_relative_url = await run_in_threadpool(therapy_graph.generate_roadmap, session_obj.session_id, final_therapy_plan)
         
         # Construct absolute path for verification
-        graph_filename = Path(graph_relative_url).name # e.g., session_ID.png
-        graph_abs_path = GRAPHS_DIR / graph_filename
+        if graph_relative_url:
+            graph_filename = Path(graph_relative_url).name # e.g., session_ID.png
+            graph_abs_path = GRAPHS_DIR / graph_filename
 
-        # Verify file exists
-        if graph_abs_path.exists():
-            final_graph_path = graph_relative_url # Store the URL for the frontend
-            session_logger.info("RAG_GRAPH_GENERATION", "INFO", f"Graph generated successfully. Local path: {graph_abs_path}")
-            session_logger.debug("RAG_GRAPH_GENERATION", "DEBUG", f"[GRAPH] Generated at: {final_graph_path}")
+            # Verify file exists
+            if graph_abs_path.exists():
+                final_graph_path = graph_relative_url # Store the URL for the frontend
+                session_logger.info("RAG_GRAPH_GENERATION", "INFO", f"Graph generated successfully. Local path: {graph_abs_path}")
+                session_logger.debug("RAG_GRAPH_GENERATION", "DEBUG", f"[GRAPH] Generated at: {final_graph_path}")
+            else:
+                session_logger.error("RAG_GRAPH_GENERATION", "ERROR", f"Generated graph file not found on disk at {graph_abs_path}. Returned URL: {graph_relative_url}")
+                session_errors.append({"stage": "RAG_GRAPH_GENERATION", "type": "FileNotFound", "message": f"Graph file not created at {graph_abs_path}"})
+                final_graph_path = None # Ensure it's explicitly None if not found
         else:
-            session_logger.error("RAG_GRAPH_GENERATION", "ERROR", f"Generated graph file not found on disk at {graph_abs_path}. Returned URL: {graph_relative_url}")
-            session_errors.append({"stage": "RAG_GRAPH_GENERATION", "type": "FileNotFound", "message": f"Graph file not created at {graph_abs_path}"})
-            final_graph_path = None # Ensure it's explicitly None if not found
+            session_logger.warning("RAG_GRAPH_GENERATION", "WARNING", "Graph generation returned None. Likely missing Graphviz 'dot' executable.")
+            final_graph_path = None
 
         session_logger.info("RAG_GRAPH_GENERATION", "END", f"RAG analysis and graph generation completed. Duration: {time.time() - rag_graph_start:.2f}s")
     except Exception as e:
