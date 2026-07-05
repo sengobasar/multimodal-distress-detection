@@ -2,9 +2,6 @@
 
 An adaptive diagnostic interview system featuring a Flutter-based frontend and a FastAPI (Python) backend. The system uses a Finite State Machine (FSM) to provide an adaptive questioning experience based on clinical severity.
 
-## 🚀 Getting Started
-aider --model ollama/deepseek-coder:1.3b backend/mental_state_engine/src/main.py
-Follow these steps to get the environment up and running.
 
 ### 1. Backend Setup (FastAPI)
 
